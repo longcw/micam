@@ -59,6 +59,11 @@ class OggOpusWriter:
         # configuration; None until a packet has actually arrived
         self._silence: Optional[bytes] = None
 
+    @property
+    def seconds(self) -> float:
+        """Audio written so far, by the granule clock FFmpeg times it with."""
+        return self._granule / OPUS_RATE
+
     def wrap(self, packet: bytes) -> bytes:
         """Bytes to write for one Opus packet, preceded by the headers on the first call."""
         if not packet:

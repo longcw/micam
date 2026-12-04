@@ -9,6 +9,7 @@ from unittest import mock
 import aiohttp
 
 from micam import (
+    AUDIO_MAX_LEAD,
     AUDIO_GIVEUP_SECONDS,
     AUDIO_INPUTS,
     AUDIO_RATES,
@@ -24,6 +25,7 @@ from micam import (
     STDERR_READ_TIMEOUT,
     RTSPBridge,
 )
+from micam.opus import OggOpusWriter
 
 
 def audio_input(codec_id, rate=8000):
@@ -425,3 +427,34 @@ class LateCodecTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PacedWebSocket(FakeWebSocket):
+    """Hands out frames at a live camera's pace rather than as one buffered burst."""
+
+    async def receive(self):
+        await asyncio.sleep(0.01)
+        return await super().receive()
+
+
+class AudioLeadTest(unittest.IsolatedAsyncioTestCase):
+    """A camera whose audio clock runs fast pushed the sample count six seconds
+    ahead of the wall clock in a day, and FFmpeg held every sound that long."""
+
+    async def written(self, counted_s):
+        bridge = build_bridge()
+        bridge._ogg = OggOpusWriter()
+        bridge._ogg.wrap(bytes([0xF8, 1]))
+        bridge._ogg._granule = int(counted_s * 48000)
+        bridge._video_t0 = asyncio.get_running_loop().time()
+        bridge.audio_write = mock.AsyncMock()
+        frames = [SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=bytes([0xF8, 1]))] * 5
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(bridge._drain_audio(PacedWebSocket(frames)), 0.3)
+        return bridge.audio_write.await_count
+
+    async def test_audio_in_step_with_the_clock_is_written(self):
+        self.assertEqual(await self.written(0.0), 4)
+
+    async def test_audio_ahead_of_the_clock_is_dropped(self):
+        self.assertEqual(await self.written(AUDIO_MAX_LEAD + 1.0), 0)

@@ -89,6 +89,13 @@ STDERR_READ_TIMEOUT = 5.0
 # advertising a track it cannot deliver.
 AUDIO_GIVEUP_SECONDS = 60.0
 
+# Furthest the audio's sample count may run ahead of the wall clock video is
+# stamped by. A camera's audio clock runs a little fast (64 ppm on one), and FFmpeg
+# holds audio stamped ahead of video until video catches up, so an unchecked count
+# reaches every listener as delay: six seconds a day into a session. A frame past
+# the limit is dropped instead.
+AUDIO_MAX_LEAD = 0.2
+
 # Longest the video socket may sit idle before the bridge gives up on the session.
 VIDEO_RECEIVE_TIMEOUT = 60.0
 
@@ -150,6 +157,10 @@ class RTSPBridge:
         self._audio_silence: Optional[bytes] = None
         self._audio_rate: Optional[int] = None
         self._audio_gap_start: Optional[float] = None
+        # raw audio bytes written this session, its clock when the input is not Ogg
+        self._pcm_bytes = 0
+        # when the first video frame reached FFmpeg, the origin of the video's timestamps
+        self._video_t0: Optional[float] = None
         # set for the life of an Opus session, which is framed as Ogg on the way out
         self._ogg: Optional[OggOpusWriter] = None
         # when video last reached FFmpeg, for the watchdog to measure against. None
@@ -482,7 +493,14 @@ class RTSPBridge:
                     if self._audio_gap_start is not None:
                         await self._fill_gap(now - self._audio_gap_start)
                         self._audio_gap_start = None
+                audio_s = self._ogg.seconds if self._ogg else self._pcm_bytes / self._audio_rate
+                lead = audio_s - (now - self._video_t0) if self._video_t0 is not None else 0.0
+                if lead > AUDIO_MAX_LEAD:
+                    logger.info("Audio ran %.2fs ahead of the clock; dropped a frame", lead)
+                    continue
                 data = self._ogg.wrap(msg.data) if self._ogg else msg.data
+                if not self._ogg:
+                    self._pcm_bytes += len(data)
                 await asyncio.wait_for(self.audio_write(data), timeout=AUDIO_WRITE_TIMEOUT)
             elif msg.type == aiohttp.WSMsgType.TEXT:
                 # a codec change would need a different FFmpeg input, which a live
@@ -511,6 +529,8 @@ class RTSPBridge:
             filler = b""
         if not filler:
             return
+        if not self._ogg:
+            self._pcm_bytes += len(filler)
         logger.info("Audio resumed; filling %.1fs of silence", seconds)
         await asyncio.wait_for(self.audio_write(filler), timeout=AUDIO_WRITE_TIMEOUT)
 
@@ -529,6 +549,7 @@ class RTSPBridge:
         self._audio_silence = AUDIO_SILENCE.get(fmt, b"\xff")
         self._audio_rate = rate
         self._audio_gap_start = None
+        self._pcm_bytes = 0
         down_since: Optional[float] = None
         try:
             while not self._shutting_down:
@@ -629,6 +650,7 @@ class RTSPBridge:
                                     if self._is_keyframe(msg.data):
                                         logger.info("Keyframe detected! Starting stream...")
                                         self.waiting_for_keyframe = False
+                                        self._video_t0 = asyncio.get_running_loop().time()
                                         self.video_started.set()
                                     else:
                                         logger.debug("Skipping non-keyframe data...")
